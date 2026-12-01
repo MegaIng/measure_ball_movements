@@ -256,7 +256,11 @@ def main() -> None:
     )
 
     samples: list[AnalyzedSample] = []
+    reference_entries: list[NoteEntry] = []
     for entry in notes.entries:
+        if entry.distance is None:
+            reference_entries.append(entry)
+            continue
         if entry.file_id in excluded_ids:
             continue
         csv_path = resolve_recording_path(recordings_dir, entry.file_id)
@@ -322,6 +326,9 @@ def main() -> None:
     print(f"Threshold: {args.threshold:.2f} N")
     if excluded_ids:
         print(f"Excluded:  {sorted(excluded_ids)}")
+    if reference_entries:
+        ref_str = ", ".join(f"{e.file_id} ({e.note})" if e.note else e.file_id for e in reference_entries)
+        print(f"Non-dist:  {ref_str}")
     print()
 
     kin_hdr = " {'v0_m/s':>7} {'a_eff':>6} {'mu_eff':>6}" if has_kinematics else ""

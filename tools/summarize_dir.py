@@ -40,6 +40,9 @@ def main() -> None:
 
     for csv_path in csv_files:
         rec = load_recording(csv_path)
+        if rec.load_n.size == 0:
+            print(f"{rec.file_id:<6}   (empty / no load-cell samples)")
+            continue
         pulse = extract_main_pulse(rec, threshold_n=args.threshold)
         bad_dt = rec.load_timing.non_monotonic_count + rec.imu_timing.non_monotonic_count
         print(

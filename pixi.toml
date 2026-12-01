@@ -9,6 +9,7 @@ version = "0.1.0"
 summarize = "python -m tools.summarize_dir"
 inspect = "python -m tools.inspect_recording"
 analyze = "python -m tools.analyze_notes"
+calibrate = "python -m tools.analyze_calibration"
 
 [dependencies]
 python = ">=3.15.2,<3.16"

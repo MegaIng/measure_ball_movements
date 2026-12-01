@@ -45,7 +45,7 @@ class Recording:
 @dataclass
 class NoteEntry:
     file_id: str
-    distance: float
+    distance: float | None
     note: str = ""
 
 
@@ -228,13 +228,17 @@ def load_notes(notes_path: str | Path) -> NotesDataset:
             continue
         parts = line.split(maxsplit=2)
         parsed_dist: float | None = None
+        is_placeholder = False
         if len(parts) >= 2:
-            try:
-                parsed_dist = float(parts[1])
-            except ValueError:
-                parsed_dist = None
+            if parts[1] in ("-", "--", "---", "na", "n/a", "NA", "N/A"):
+                is_placeholder = True
+            else:
+                try:
+                    parsed_dist = float(parts[1])
+                except ValueError:
+                    parsed_dist = None
 
-        if parsed_dist is not None:
+        if parsed_dist is not None or (data_started and is_placeholder):
             data_started = True
             note = parts[2].strip() if len(parts) > 2 else ""
             entries.append(NoteEntry(file_id=parts[0], distance=parsed_dist, note=note))

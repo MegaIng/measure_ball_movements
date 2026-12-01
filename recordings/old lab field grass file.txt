@@ -1,7 +1,7 @@
 
 field: old lab grass
 ball: 168g cirumfrence: 43cm
-file distance (m)
+file distance (m) note
 0B 2.1
 0C 1.8 (recording signficantly too long)
 0D 0.4 (inexact measurement)
@@ -11,3 +11,5 @@ file distance (m)
 12 3.0
 13 1.7
 14 1.6
+15 --- measurement 2x air swing
+16 --- hold straight up, straight down. Includes a press against the ceiling (which turned out to be more moveable than thought).
