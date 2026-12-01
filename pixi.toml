@@ -1,0 +1,17 @@
+[workspace]
+authors = ["Cornelius Krupp <cornelius.krupp@studium.uni-hamburg.de>"]
+channels = ["conda-forge"]
+name = "measure_ball_floor"
+platforms = ["linux-64"]
+version = "0.1.0"
+
+[tasks]
+summarize = "python -m tools.summarize_dir"
+inspect = "python -m tools.inspect_recording"
+analyze = "python -m tools.analyze_notes"
+
+[dependencies]
+python = ">=3.15.2,<3.16"
+numpy = ">=2.5.5,<3"
+scipy = ">=1.18.1,<2"
+matplotlib = ">=3.11.2,<4"
