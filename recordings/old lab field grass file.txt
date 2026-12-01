@@ -1,0 +1,13 @@
+
+old lab field grass
+file distance
+08 2.2
+0B 2.1
+0C 1.8 (recording signficantly too long)
+0D 0.4 (inexact measurement)
+0E 0.6
+10 1.4 (floor contact might be in recording)
+11 2.1
+12 3.0
+13 1.7
+14 1.6
