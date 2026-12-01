@@ -1,7 +1,7 @@
 
-old lab field grass
-file distance
-08 2.2
+field: old lab grass
+ball: 168g cirumfrence: 43cm
+file distance (m)
 0B 2.1
 0C 1.8 (recording signficantly too long)
 0D 0.4 (inexact measurement)
