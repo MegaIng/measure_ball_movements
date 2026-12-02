@@ -16,8 +16,12 @@ DEFAULT_OUTPUT_ROOT = Path("analysis_output")
 _TAG_RE = re.compile(r"\[([^\[\]]*)\]")
 _ATTR_RE = re.compile(r"(?<!\S)([A-Za-z_][A-Za-z0-9_-]*)=([^\s]+)")
 _SECTION_RE = re.compile(r"^-{2,}\s*measurements\s*-{2,}$", flags=re.IGNORECASE)
-_VALID_DIRS = {"forward", "fwd", "0", "reverse", "rev", "180"}
-_REVERSE_DIRS = {"reverse", "rev", "180"}
+_NAMED_DIRS = {
+    "forward": 0.0,
+    "fwd": 0.0,
+    "reverse": 180.0,
+    "rev": 180.0,
+}
 _PLACEHOLDER_TYPES = {
     "cal": "cal",
     "skip": "skip",
@@ -77,10 +81,22 @@ class NoteEntry:
         return self.kind == "skip" or "exclude" in self.tags or "bad" in self.tags
 
     @property
-    def is_reverse(self) -> bool:
+    def direction_deg(self) -> float | None:
+        raw = self.attrs.get("dir")
+        if raw is not None:
+            return _parse_dir_deg(raw, self.file_id)
         if "reverse" in self.tags:
-            return True
-        return self.attrs.get("dir", "").lower() in _REVERSE_DIRS
+            return 180.0
+        return None
+
+    @property
+    def is_reverse(self) -> bool:
+        deg = self.direction_deg
+        if deg is None:
+            return False
+        # Angular distance from forward (0 deg) in [0, 180]; treat within 45 deg of 180 as reverse.
+        wrapped = ((deg + 180.0) % 360.0) - 180.0
+        return abs(wrapped) >= 135.0
 
     @property
     def max_load_n(self) -> float | None:
@@ -292,6 +308,25 @@ def _parse_max_load_n(raw: str, file_id: str) -> float:
     return val
 
 
+def _parse_dir_deg(raw: str, file_id: str) -> float:
+    clean = raw.strip()
+    low = clean.lower()
+    if low in _NAMED_DIRS:
+        return _NAMED_DIRS[low]
+    match = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)\s*(?:deg|°)?", clean, flags=re.IGNORECASE)
+    if not match:
+        raise ValueError(
+            f"Unrecognized dir={raw!r} on entry {file_id!r}: expected 'forward', 'reverse', "
+            f"or an angle in degrees between -360 and 360 (e.g. 'dir=90'){_comma_hint(clean)}"
+        )
+    deg = float(match.group(1))
+    if not (-360.0 <= deg <= 360.0):
+        raise ValueError(
+            f"Out-of-range dir={raw!r} on entry {file_id!r}: angle must be between -360 and 360"
+        )
+    return deg
+
+
 def _parse_inline_note(raw_note: str, file_id: str) -> tuple[str, list[str], dict[str, str]]:
     """Extract [tags] and key=value pairs while leaving remaining note text intact."""
     tags: list[str] = []
@@ -312,11 +347,8 @@ def _parse_inline_note(raw_note: str, file_id: str) -> tuple[str, list[str], dic
 
     if "max_load" in attrs:
         _parse_max_load_n(attrs["max_load"], file_id)
-    if "dir" in attrs and attrs["dir"].lower() not in _VALID_DIRS:
-        raise ValueError(
-            f"Unrecognized dir={attrs['dir']!r} on entry {file_id!r}: "
-            f"expected one of {sorted(_VALID_DIRS)}"
-        )
+    if "dir" in attrs:
+        _parse_dir_deg(attrs["dir"], file_id)
 
     return clean, tags, attrs
 

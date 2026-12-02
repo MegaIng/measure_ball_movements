@@ -63,6 +63,7 @@ The format is designed to be quick to type in any plain-text editor, easy to ext
     - `[reverse]` — marks an opposite-direction (180°) kick for slope/grain checks.
     - Any other `[custom_tag]` is preserved verbatim.
   - Optional inline `key=value` attributes:
+    - `dir=<angle|forward|reverse>` — records kick direction in degrees (`-360` to `360`, e.g. `dir=90`, `dir=180`); angles within 45° of 180° (`135°..225°` / `-225°..-135°`) are treated as reverse.
     - `max_load=5N` on a `cal` line caps `|load|` when fitting that calibration file (useful if a static hold includes an accidental bump or ceiling press).
 
 ## Test & Calibration Protocol

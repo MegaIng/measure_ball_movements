@@ -17,7 +17,8 @@
 #      - Built-in types: a number (ball kick distance), "cal" (calibration),
 #        "skip" / "bad" (ignored run kept for traceability), or "---" (note).
 #      - Optional inline tags: [reverse], [exclude] (or any custom [tag]).
-#      - Optional inline key=value pairs: e.g. max_load=5N (cap for cal fits).
+#      - Optional inline key=value pairs: e.g. dir=90 (-360..360 deg, angles
+#        near 180 deg count as reverse), max_load=5N (cap for cal fits).
 #
 # RECOMMENDED TEST & CALIBRATION PROTOCOL
 #   Before recording:

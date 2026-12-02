@@ -153,6 +153,9 @@ def test_load_notes_template_and_new_format(tmp_path: Path) -> None:
         ("--- measurements ---\n01 1.5 [reverse\n", "Unmatched"),
         ("--- measurements ---\n01 1.5 []\n", "Empty tag"),
         ("--- measurements ---\n01 1.5 dir=backwards\n", "Unrecognized dir="),
+        ("--- measurements ---\n01 1.5 dir=90,5\n", "decimal separator"),
+        ("--- measurements ---\n01 1.5 dir=361\n", "Out-of-range dir="),
+        ("--- measurements ---\n01 1.5 dir=-361\n", "Out-of-range dir="),
     ],
 )
 def test_load_notes_rejects_ambiguous_or_invalid_human_input(
@@ -162,6 +165,39 @@ def test_load_notes_rejects_ambiguous_or_invalid_human_input(
     p.write_text(content, encoding="utf-8")
     with pytest.raises(ValueError, match=err_match):
         load_notes(p)
+
+
+@pytest.mark.parametrize(
+    ("dir_expr", "expected_deg", "expected_reverse"),
+    [
+        ("forward", 0.0, False),
+        ("0", 0.0, False),
+        ("45", 45.0, False),
+        ("90", 90.0, False),
+        ("-90", -90.0, False),
+        ("90deg", 90.0, False),
+        ("90°", 90.0, False),
+        ("134.9", 134.9, False),
+        ("135", 135.0, True),
+        ("180", 180.0, True),
+        ("-180", -180.0, True),
+        ("200", 200.0, True),
+        ("225", 225.0, True),
+        ("-150", -150.0, True),
+        ("reverse", 180.0, True),
+        ("270", 270.0, False),
+        ("360", 360.0, False),
+        ("-360", -360.0, False),
+    ],
+)
+def test_load_notes_arbitrary_dir_angles(
+    tmp_path: Path, dir_expr: str, expected_deg: float, expected_reverse: bool
+) -> None:
+    p = tmp_path / "notes.txt"
+    p.write_text(f"--- measurements ---\n01 1.5 dir={dir_expr}\n", encoding="utf-8")
+    entry = load_notes(p).kick_entries()[0]
+    assert entry.direction_deg == pytest.approx(expected_deg)
+    assert entry.is_reverse is expected_reverse
 
 
 def test_series_discovery_and_path_resolution(tmp_path: Path) -> None:
