@@ -17,6 +17,7 @@ from tools.mfad_io import (
     PulseSummary,
     Recording,
     extract_main_pulse,
+    find_notes_file,
     load_notes,
     load_recording,
     resolve_recording_path,
@@ -91,11 +92,12 @@ def _plot_waveforms(
 
         ax.axhline(pulse.threshold_n, color="gray", ls="--", lw=0.8)
         ax.axvspan(s_x, e_x, color="tab:purple", alpha=0.2)
+        tag_str = " " + " ".join(f"[{t}]" for t in sample.entry.tags) if sample.entry.tags else ""
         note_str = f" {sample.entry.note}" if sample.entry.note else ""
         ax.set_title(
             f"{sample.entry.file_id}: dist={sample.entry.distance:g}{unit_suffix} | "
             f"pk={pulse.peak_load_n:.1f} N, J={pulse.impulse_ns:.3f} N*s, "
-            f"dur={pulse.duration_ms:.1f} ms{note_str}",
+            f"dur={pulse.duration_ms:.1f} ms{tag_str}{note_str}",
             fontsize=8.5,
         )
         ax.set_ylabel("load (N)")
@@ -120,6 +122,7 @@ def _plot_strength_vs_distance(
     peaks = np.array([s.pulse.peak_load_n for s in samples], dtype=np.float64)
     impulses = np.array([s.pulse.impulse_ns for s in samples], dtype=np.float64)
     impulses_sq = impulses**2
+    has_reverse = any(s.entry.is_reverse for s in samples)
 
     panels = [
         ("Peak load (N)", peaks, False),
@@ -134,10 +137,12 @@ def _plot_strength_vs_distance(
         pr, pp, sr, sp = _corr_summary(xvals, distances)
         for sample, xv, yv in zip(samples, xvals, distances):
             has_note = bool(sample.entry.note)
+            marker = "^" if sample.entry.is_reverse else "o"
             ax.scatter(
                 xv,
                 yv,
-                s=55,
+                s=60,
+                marker=marker,
                 facecolors="none" if has_note else "tab:blue",
                 edgecolors="tab:orange" if has_note else "tab:blue",
                 linewidths=1.5,
@@ -192,63 +197,32 @@ def _plot_strength_vs_distance(
     axes[0].scatter(
         [], [], s=55, facecolors="none", edgecolors="tab:orange", linewidths=1.5, label="has note in txt"
     )
+    if has_reverse:
+        axes[0].scatter(
+            [], [], s=55, marker="^", facecolors="tab:blue", edgecolors="tab:blue", label="[reverse] kick"
+        )
     axes[0].legend(loc="best", fontsize=8)
 
     fig.savefig(out_path, dpi=150)
     plt.close(fig)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Analyze MFAD recordings listed in a manual notes file."
-    )
-    parser.add_argument(
-        "notes_file",
-        type=Path,
-        help="Path to the manual notes .txt file.",
-    )
-    parser.add_argument(
-        "--recordings-dir",
-        type=Path,
-        default=None,
-        help="Directory containing .csv recordings (default: parent directory of notes_file).",
-    )
-    parser.add_argument(
-        "--threshold",
-        type=float,
-        default=0.0,
-        help="Force threshold (N) to bound the main positive pulse (default: 0.0).",
-    )
-    parser.add_argument(
-        "--exclude",
-        nargs="*",
-        default=[],
-        help="Optional recording IDs to exclude from correlation & plots (default: none).",
-    )
-    parser.add_argument(
-        "--distance-unit",
-        type=str,
-        default=None,
-        help="Optional distance unit override (defaults to unit parsed from notes header, if present).",
-    )
-    parser.add_argument(
-        "--zoom-ms",
-        type=float,
-        default=50.0,
-        help="Half-width (ms) around peak for zoomed waveform grid (default: 50.0).",
-    )
-    parser.add_argument(
-        "--out-dir",
-        type=Path,
-        default=None,
-        help="Directory to write summary.csv and diagnostic plots. If omitted, only prints to stdout.",
-    )
-    args = parser.parse_args()
-
-    notes = load_notes(args.notes_file)
-    recordings_dir = args.recordings_dir or args.notes_file.parent
-    excluded_ids = set(args.exclude)
-    distance_unit = args.distance_unit if args.distance_unit is not None else notes.distance_unit
+def run_analyze(
+    series_or_notes: str | Path,
+    recordings_dir: Path | None = None,
+    threshold_n: float = 0.0,
+    exclude: list[str] | None = None,
+    include_excluded: bool = False,
+    distance_unit_override: str | None = None,
+    zoom_ms: float = 50.0,
+    out_dir: Path | None = None,
+) -> list[AnalyzedSample]:
+    """Run basic summary, correlations, and waveform/scatter plots for a notes file or series."""
+    series_name, notes_path, default_rec_dir = find_notes_file(series_or_notes)
+    rec_dir = recordings_dir or default_rec_dir
+    notes = load_notes(notes_path)
+    excluded_ids = set(exclude or [])
+    distance_unit = distance_unit_override if distance_unit_override is not None else notes.distance_unit
     has_kinematics = (
         notes.ball_mass_kg is not None
         and notes.ball_mass_kg > 0
@@ -256,18 +230,29 @@ def main() -> None:
     )
 
     samples: list[AnalyzedSample] = []
-    reference_entries: list[NoteEntry] = []
-    for entry in notes.entries:
-        if entry.distance is None:
-            reference_entries.append(entry)
-            continue
-        if entry.file_id in excluded_ids:
-            continue
-        csv_path = resolve_recording_path(recordings_dir, entry.file_id)
-        rec = load_recording(csv_path)
-        pulse = extract_main_pulse(rec, threshold_n=args.threshold)
+    cal_entries: list[NoteEntry] = []
+    skipped_entries: list[NoteEntry] = []
+    other_entries: list[NoteEntry] = []
 
-        half_s = args.zoom_ms / 1e3
+    for entry in notes.entries:
+        if entry.is_calibration:
+            cal_entries.append(entry)
+            continue
+        if entry.distance is None:
+            if entry.is_excluded:
+                skipped_entries.append(entry)
+            else:
+                other_entries.append(entry)
+            continue
+        if entry.file_id in excluded_ids or (entry.is_excluded and not include_excluded):
+            skipped_entries.append(entry)
+            continue
+
+        csv_path = resolve_recording_path(rec_dir, entry.file_id)
+        rec = load_recording(csv_path)
+        pulse = extract_main_pulse(rec, threshold_n=threshold_n)
+
+        half_s = zoom_ms / 1e3
         imu_mask = (rec.imu_t_s >= pulse.peak_time_s - half_s) & (
             rec.imu_t_s <= pulse.peak_time_s + half_s
         )
@@ -306,11 +291,11 @@ def main() -> None:
         )
 
     if not samples:
-        raise SystemExit("No recordings to analyze after filtering.")
+        raise SystemExit(f"No distance-labeled kicks to analyze in {notes_path}.")
 
-    title = notes.title or args.notes_file.stem
+    title = notes.title or series_name
     print(f"Dataset:   {title}")
-    print(f"Notes:     {args.notes_file}")
+    print(f"Notes:     {notes_path}")
     if notes.metadata_lines:
         print(f"Metadata:  {' | '.join(notes.metadata_lines)}")
     if distance_unit:
@@ -323,22 +308,24 @@ def main() -> None:
             f"Ball circ: {notes.ball_circumference_m * 100:.1f} cm "
             f"(radius={radius_m * 100:.2f} cm)"
         )
-    print(f"Threshold: {args.threshold:.2f} N")
-    if excluded_ids:
-        print(f"Excluded:  {sorted(excluded_ids)}")
-    if reference_entries:
-        ref_str = ", ".join(f"{e.file_id} ({e.note})" if e.note else e.file_id for e in reference_entries)
-        print(f"Non-dist:  {ref_str}")
+    print(f"Threshold: {threshold_n:.2f} N")
+    if cal_entries:
+        cal_s = ", ".join(f"{e.file_id} ({e.note})" if e.note else e.file_id for e in cal_entries)
+        print(f"Cal runs:  {cal_s}")
+    if skipped_entries:
+        sk_s = ", ".join(e.file_id for e in skipped_entries)
+        print(f"Excluded:  {sk_s}")
+    if other_entries:
+        oth_s = ", ".join(e.file_id for e in other_entries)
+        print(f"Ref runs:  {oth_s}")
     print()
 
-    kin_hdr = " {'v0_m/s':>7} {'a_eff':>6} {'mu_eff':>6}" if has_kinematics else ""
     header = (
         f"{'id':<4} {'dist':>6} {'dur_s':>6} {'med_N':>7} {'min_N':>7} "
         f"{'pk_N':>7} {'p_ms':>6} {'p_pts':>5} {'imp_Ns':>8} {'imu|a|':>7}"
         + (f" {'v0_m/s':>7} {'a_eff':>6} {'mu_eff':>6}" if has_kinematics else "")
         + f"  {'mark':<18} note"
     )
-    del kin_hdr
     print(header)
     print("-" * (len(header) + 12))
     for s in samples:
@@ -348,6 +335,8 @@ def main() -> None:
             ae_s = f"{s.implied_decel_ms2:6.2f}" if s.implied_decel_ms2 is not None else f"{'nan':>6}"
             mu_s = f"{s.implied_mu_eff:6.3f}" if s.implied_mu_eff is not None else f"{'nan':>6}"
             kin_cols = f" {v0_s} {ae_s} {mu_s}"
+        tag_prefix = " ".join(f"[{t}]" for t in s.entry.tags)
+        note_disp = f"{tag_prefix} {s.entry.note}".strip()
         print(
             f"{s.entry.file_id:<4} "
             f"{s.entry.distance:6.2f} "
@@ -361,7 +350,7 @@ def main() -> None:
             f"{s.imu_peak_mag_ms2:7.1f}"
             f"{kin_cols}  "
             f"{s.recording.mark:<18} "
-            f"{s.entry.note}"
+            f"{note_disp}"
         )
 
     distances = np.array([s.entry.distance for s in samples], dtype=np.float64)
@@ -400,11 +389,11 @@ def main() -> None:
             else:
                 print(f"  => implied effective deceleration a_eff = {a_fit:.3f} m/s^2")
 
-    if args.out_dir is not None:
+    if out_dir is not None:
         matplotlib.use("Agg")
-        args.out_dir.mkdir(parents=True, exist_ok=True)
+        out_dir.mkdir(parents=True, exist_ok=True)
 
-        csv_out = args.out_dir / "summary.csv"
+        csv_out = out_dir / "summary.csv"
         with csv_out.open("w", newline="", encoding="utf-8") as fh:
             writer = csv.writer(fh)
             writer.writerow(
@@ -412,6 +401,8 @@ def main() -> None:
                     "file_id",
                     "distance",
                     "distance_unit",
+                    "is_reverse",
+                    "tags",
                     "duration_s",
                     "load_fs_hz",
                     "imu_fs_hz",
@@ -441,6 +432,8 @@ def main() -> None:
                         s.entry.file_id,
                         s.entry.distance,
                         distance_unit or "",
+                        "1" if s.entry.is_reverse else "0",
+                        ",".join(s.entry.tags),
                         f"{s.recording.duration_s:.6f}",
                         f"{s.recording.load_timing.sample_rate_hz:.2f}",
                         f"{s.recording.imu_timing.sample_rate_hz:.2f}",
@@ -461,30 +454,94 @@ def main() -> None:
                     ]
                 )
 
-        dist_label = (
-            f"distance ({distance_unit})" if distance_unit else "distance (from notes)"
-        )
+        dist_label = f"distance ({distance_unit})" if distance_unit else "distance (from notes)"
         _plot_waveforms(
             samples,
             title,
             distance_unit=distance_unit,
-            zoom_ms=args.zoom_ms,
-            out_path=args.out_dir / "waveforms_zoomed.png",
+            zoom_ms=zoom_ms,
+            out_path=out_dir / "waveforms_zoomed.png",
         )
         _plot_waveforms(
             samples,
             title,
             distance_unit=distance_unit,
             zoom_ms=None,
-            out_path=args.out_dir / "waveforms_full.png",
+            out_path=out_dir / "waveforms_full.png",
         )
         _plot_strength_vs_distance(
             samples,
             title,
             distance_label=dist_label,
-            out_path=args.out_dir / "strength_vs_distance.png",
+            out_path=out_dir / "strength_vs_distance.png",
         )
-        print(f"\nWrote summary.csv and diagnostic plots to {args.out_dir}")
+        print(f"\nWrote summary.csv and diagnostic plots to {out_dir}")
+
+    return samples
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Analyze MFAD recordings listed in a series folder or manual notes file."
+    )
+    parser.add_argument(
+        "series_or_notes",
+        type=str,
+        help="Series name (under recordings/), series directory, or path to notes.txt.",
+    )
+    parser.add_argument(
+        "--recordings-dir",
+        type=Path,
+        default=None,
+        help="Directory containing .csv recordings (default: parent directory of notes file).",
+    )
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=0.0,
+        help="Force threshold (N) to bound the main positive pulse (default: 0.0).",
+    )
+    parser.add_argument(
+        "--exclude",
+        nargs="*",
+        default=[],
+        help="Additional recording IDs to exclude.",
+    )
+    parser.add_argument(
+        "--include-excluded",
+        action="store_true",
+        help="Include entries tagged [exclude] in the notes file.",
+    )
+    parser.add_argument(
+        "--distance-unit",
+        type=str,
+        default=None,
+        help="Optional distance unit override (defaults to unit parsed from notes).",
+    )
+    parser.add_argument(
+        "--zoom-ms",
+        type=float,
+        default=50.0,
+        help="Half-width (ms) around peak for zoomed waveform grid (default: 50.0).",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="Directory to write summary.csv and diagnostic plots.",
+    )
+    args = parser.parse_args()
+
+    run_analyze(
+        series_or_notes=args.series_or_notes,
+        recordings_dir=args.recordings_dir,
+        threshold_n=args.threshold,
+        exclude=args.exclude,
+        include_excluded=args.include_excluded,
+        distance_unit_override=args.distance_unit,
+        zoom_ms=args.zoom_ms,
+        out_dir=args.out_dir,
+    )
 
 
 if __name__ == "__main__":

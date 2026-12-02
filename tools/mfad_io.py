@@ -9,6 +9,27 @@ from pathlib import Path
 
 import numpy as np
 
+DEFAULT_RECORDINGS_ROOT = Path("recordings")
+DEFAULT_OUTPUT_ROOT = Path("analysis_output")
+
+_TAG_RE = re.compile(r"\[([^\[\]]+)\]")
+_ATTR_RE = re.compile(r"(?<!\S)([A-Za-z_][A-Za-z0-9_-]*)=([^\s]+)")
+_SECTION_RE = re.compile(r"^-{2,}\s*measurements\s*-{2,}$", flags=re.IGNORECASE)
+_PLACEHOLDER_TYPES = {
+    "cal": "cal",
+    "calibration": "cal",
+    "skip": "skip",
+    "bad": "skip",
+    "ignore": "skip",
+    "-": "ref",
+    "--": "ref",
+    "---": "ref",
+    "ref": "ref",
+    "note": "ref",
+    "na": "ref",
+    "n/a": "ref",
+}
+
 
 @dataclass
 class StreamTiming:
@@ -47,18 +68,59 @@ class NoteEntry:
     file_id: str
     distance: float | None
     note: str = ""
+    kind: str = "kick"
+    tags: list[str] = field(default_factory=list)
+    attrs: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def is_calibration(self) -> bool:
+        return self.kind == "cal"
+
+    @property
+    def is_excluded(self) -> bool:
+        return self.kind == "skip" or "exclude" in self.tags or "bad" in self.tags
+
+    @property
+    def is_reverse(self) -> bool:
+        if "reverse" in self.tags:
+            return True
+        return self.attrs.get("dir", "").lower() in ("reverse", "rev", "180")
+
+    @property
+    def max_load_n(self) -> float | None:
+        raw = self.attrs.get("max_load")
+        if raw is None:
+            return None
+        match = re.match(r"^(\d+(?:\.\d+)?)\s*n?$", raw.strip(), flags=re.IGNORECASE)
+        if not match:
+            raise ValueError(f"Invalid max_load attribute {raw!r} on entry {self.file_id!r}")
+        return float(match.group(1))
 
 
 @dataclass
 class NotesDataset:
     path: Path
     title: str
+    metadata: dict[str, str]
     metadata_lines: list[str]
     columns: list[str]
     distance_unit: str | None
     ball_mass_kg: float | None
     ball_circumference_m: float | None
     entries: list[NoteEntry] = field(default_factory=list)
+
+    def kick_entries(self, include_excluded: bool = False) -> list[NoteEntry]:
+        return [
+            e
+            for e in self.entries
+            if e.distance is not None and (include_excluded or not e.is_excluded)
+        ]
+
+    def calibration_entries(self) -> list[NoteEntry]:
+        return [e for e in self.entries if e.is_calibration]
+
+    def excluded_entries(self) -> list[NoteEntry]:
+        return [e for e in self.entries if e.is_excluded]
 
 
 @dataclass
@@ -208,81 +270,204 @@ def _parse_length_m(text: str) -> float | None:
     return val / 1000.0
 
 
-def load_notes(notes_path: str | Path) -> NotesDataset:
-    """Parse a manual measurement notes file.
+def _parse_inline_note(raw_note: str) -> tuple[str, list[str], dict[str, str]]:
+    """Extract [tags] and key=value pairs while leaving remaining note text intact."""
+    tags = [m.group(1).strip().lower() for m in _TAG_RE.finditer(raw_note)]
+    without_tags = _TAG_RE.sub("", raw_note)
+    attrs: dict[str, str] = {}
+    for m in _ATTR_RE.finditer(without_tags):
+        attrs[m.group(1).strip().lower()] = m.group(2).strip()
+    clean = _ATTR_RE.sub("", without_tags)
+    clean = re.sub(r"\s+", " ", clean).strip()
+    return clean, tags, attrs
 
-    Accepts leading metadata lines (e.g. 'field: ...', 'ball: 168g ...'),
-    a column header line (e.g. 'file distance (m)'), and data lines of the form
-    '<file_id> <float_distance> [optional note]'.
+
+def load_notes(notes_path: str | Path) -> NotesDataset:
+    """Parse a measurement series notes file.
+
+    Supports:
+    - Comment lines starting with '#' and blank lines anywhere.
+    - Leading 'key: value' metadata lines (extensible with arbitrary custom keys).
+    - Optional '--- measurements ---' section divider and/or 'file distance...' header.
+    - Measurement rows: '<file_id> <distance|cal|skip|bad|---> [notes, [tags], key=value]'.
     """
     path = Path(notes_path)
     header_lines: list[str] = []
     entries: list[NoteEntry] = []
 
     with path.open("r", encoding="utf-8") as fh:
-        lines = [line.strip() for line in fh]
+        raw_lines = [line.strip() for line in fh]
 
-    data_started = False
-    for line_no, line in enumerate(lines, start=1):
-        if not line:
+    in_measurements = False
+    for line_no, line in enumerate(raw_lines, start=1):
+        if not line or line.startswith("#"):
             continue
-        parts = line.split(maxsplit=2)
-        parsed_dist: float | None = None
-        is_placeholder = False
-        if len(parts) >= 2:
-            if parts[1] in ("-", "--", "---", "na", "n/a", "NA", "N/A"):
-                is_placeholder = True
-            else:
-                try:
-                    parsed_dist = float(parts[1])
-                except ValueError:
-                    parsed_dist = None
+        if _SECTION_RE.match(line):
+            in_measurements = True
+            continue
 
-        if parsed_dist is not None or (data_started and is_placeholder):
-            data_started = True
-            note = parts[2].strip() if len(parts) > 2 else ""
-            entries.append(NoteEntry(file_id=parts[0], distance=parsed_dist, note=note))
-        elif not data_started:
+        parts = line.split(maxsplit=2)
+        if not in_measurements:
+            # Check if measurements started implicitly (legacy format without section divider)
+            if len(parts) >= 2 and not parts[0].endswith(":"):
+                try:
+                    float(parts[1])
+                    in_measurements = True
+                except ValueError:
+                    pass
+
+        if not in_measurements:
             header_lines.append(line)
+            continue
+
+        if len(parts) < 2:
+            raise ValueError(f"Could not parse measurement line {line_no} in {path}: {line!r}")
+
+        file_id, token = parts[0], parts[1]
+        raw_note = parts[2].strip() if len(parts) > 2 else ""
+        note_text, tags, attrs = _parse_inline_note(raw_note)
+
+        # Allow a legacy column header right after '--- measurements ---'
+        if file_id.lower() == "file" and token.lower().startswith("distance"):
+            header_lines.append(line)
+            continue
+
+        token_low = token.lower()
+        if token_low in _PLACEHOLDER_TYPES:
+            entries.append(
+                NoteEntry(
+                    file_id=file_id,
+                    distance=None,
+                    note=note_text,
+                    kind=_PLACEHOLDER_TYPES[token_low],
+                    tags=tags,
+                    attrs=attrs,
+                )
+            )
         else:
-            raise ValueError(f"Could not parse data line {line_no} in {path}: {line!r}")
+            try:
+                dist = float(token)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Could not parse distance/type {token!r} on line {line_no} in {path}: {line!r}"
+                ) from exc
+            entries.append(
+                NoteEntry(
+                    file_id=file_id,
+                    distance=dist,
+                    note=note_text,
+                    kind="kick",
+                    tags=tags,
+                    attrs=attrs,
+                )
+            )
 
     columns: list[str] = []
     distance_unit: str | None = None
-    metadata_lines = list(header_lines)
-    if metadata_lines and metadata_lines[-1].lower().startswith("file "):
-        col_line = metadata_lines.pop()
-        columns = col_line.split()
-        unit_match = re.search(r"\(([^)]+)\)", col_line)
-        if unit_match:
-            distance_unit = unit_match.group(1).strip()
+    metadata_lines: list[str] = []
+    for hline in header_lines:
+        if hline.lower().startswith("file "):
+            columns = hline.split()
+            unit_match = re.search(r"\(([^)]+)\)", hline)
+            if unit_match:
+                distance_unit = unit_match.group(1).strip()
+        else:
+            metadata_lines.append(hline)
 
+    metadata: dict[str, str] = {}
     title = ""
+    for mline in metadata_lines:
+        if ":" in mline:
+            key_raw, val_raw = mline.split(":", 1)
+            key = re.sub(r"\s+", "_", key_raw.strip().lower())
+            val = val_raw.strip()
+            if val:
+                metadata[key] = val
+        elif not title:
+            title = mline
+
+    if "field" in metadata:
+        title = metadata["field"]
+    elif not title and metadata_lines:
+        title = metadata_lines[0]
+
+    if "distance_unit" in metadata:
+        distance_unit = metadata["distance_unit"]
+
     ball_mass_kg: float | None = None
     ball_circumference_m: float | None = None
-    for mline in metadata_lines:
-        low = mline.lower()
-        if low.startswith("field:"):
-            title = mline.split(":", 1)[1].strip()
-        elif not title and ":" not in mline:
-            title = mline
-        if low.startswith("ball:"):
-            ball_mass_kg = _parse_mass_kg(mline)
-            ball_circumference_m = _parse_length_m(mline)
-
-    if not title and metadata_lines:
-        title = metadata_lines[0]
+    if "ball_mass" in metadata:
+        ball_mass_kg = _parse_mass_kg(metadata["ball_mass"])
+    if "ball_circumference" in metadata:
+        ball_circumference_m = _parse_length_m(metadata["ball_circumference"])
+    if "ball" in metadata:
+        if ball_mass_kg is None:
+            ball_mass_kg = _parse_mass_kg(metadata["ball"])
+        if ball_circumference_m is None:
+            ball_circumference_m = _parse_length_m(metadata["ball"])
 
     return NotesDataset(
         path=path,
         title=title,
-        metadata_lines=metadata_lines,
+        metadata=metadata,
+        metadata_lines=[f"{k}: {v}" for k, v in metadata.items()] if metadata else metadata_lines,
         columns=columns,
         distance_unit=distance_unit,
         ball_mass_kg=ball_mass_kg,
         ball_circumference_m=ball_circumference_m,
         entries=entries,
     )
+
+
+def find_notes_file(
+    series_or_path: str | Path,
+    recordings_root: Path = DEFAULT_RECORDINGS_ROOT,
+) -> tuple[str, Path, Path]:
+    """Resolve a series name, series directory, or notes .txt path.
+
+    Returns (series_name, notes_file_path, recordings_dir).
+    """
+    p = Path(series_or_path)
+    if p.is_file():
+        return (p.parent.name, p, p.parent)
+
+    candidates = [p, recordings_root / p]
+    for folder in candidates:
+        if folder.is_dir():
+            default_notes = folder / "notes.txt"
+            if default_notes.is_file():
+                return (folder.name, default_notes, folder)
+            txt_files = sorted(folder.glob("*.txt"))
+            if len(txt_files) == 1:
+                return (folder.name, txt_files[0], folder)
+            if len(txt_files) > 1:
+                raise FileNotFoundError(
+                    f"Multiple .txt files in {folder}; pass the specific notes file path."
+                )
+            raise FileNotFoundError(f"No notes.txt found inside {folder}")
+
+    raise FileNotFoundError(
+        f"Could not find notes file or series folder for {series_or_path!r} "
+        f"(checked {p} and {recordings_root / p})."
+    )
+
+
+def discover_series(recordings_root: Path = DEFAULT_RECORDINGS_ROOT) -> list[tuple[str, Path, Path]]:
+    """Discover all measurement series folders under recordings_root."""
+    if not recordings_root.is_dir():
+        return []
+    found: list[tuple[str, Path, Path]] = []
+    for child in sorted(recordings_root.iterdir()):
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        notes_file = child / "notes.txt"
+        if notes_file.is_file():
+            found.append((child.name, notes_file, child))
+        else:
+            txts = sorted(child.glob("*.txt"))
+            if len(txts) == 1:
+                found.append((child.name, txts[0], child))
+    return found
 
 
 def resolve_recording_path(recordings_dir: Path, file_id: str) -> Path:

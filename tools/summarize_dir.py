@@ -7,17 +7,17 @@ from pathlib import Path
 
 import numpy as np
 
-from tools.mfad_io import extract_main_pulse, load_recording
+from tools.mfad_io import DEFAULT_RECORDINGS_ROOT, extract_main_pulse, load_recording
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="List basic quality and signal metrics for all .csv recordings in a directory."
+        description="List basic quality and signal metrics for all .csv recordings in a series or directory."
     )
     parser.add_argument(
         "recordings_dir",
         type=Path,
-        help="Directory containing MFAD .csv recordings.",
+        help="Series name (under recordings/) or directory containing MFAD .csv recordings.",
     )
     parser.add_argument(
         "--threshold",
@@ -27,9 +27,13 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    csv_files = sorted(args.recordings_dir.glob("*.csv"))
+    target_dir = args.recordings_dir
+    if not target_dir.is_dir() and (DEFAULT_RECORDINGS_ROOT / target_dir).is_dir():
+        target_dir = DEFAULT_RECORDINGS_ROOT / target_dir
+
+    csv_files = sorted(target_dir.glob("*.csv"))
     if not csv_files:
-        raise SystemExit(f"No .csv files found in {args.recordings_dir}")
+        raise SystemExit(f"No .csv files found in {target_dir}")
 
     header = (
         f"{'file':<6} {'dur_s':>7} {'load_Hz':>8} {'imu_Hz':>7} {'bad_dt':>6} "

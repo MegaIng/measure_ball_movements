@@ -6,6 +6,9 @@ platforms = ["linux-64"]
 version = "0.1.0"
 
 [tasks]
+new-series = "python -m tools.new_series"
+series = "python -m tools.run_series"
+all-series = "python -m tools.run_series --all"
 summarize = "python -m tools.summarize_dir"
 inspect = "python -m tools.inspect_recording"
 analyze = "python -m tools.analyze_notes"

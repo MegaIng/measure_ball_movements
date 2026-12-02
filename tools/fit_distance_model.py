@@ -16,6 +16,7 @@ from scipy.optimize import least_squares
 from tools.mfad_io import (
     NoteEntry,
     Recording,
+    find_notes_file,
     load_notes,
     load_recording,
     resolve_recording_path,
@@ -62,12 +63,23 @@ class ModelResult:
     loocv_preds: np.ndarray
 
 
-def fit_calibration(csv_files: list[Path], max_load_n: float | None) -> CalibrationModel:
-    """Fit load_N = c0 + mx * accel_x on calibration recordings."""
+@dataclass
+class FitSummary:
+    series_name: str
+    title: str
+    n_kicks: int
+    distance_unit: str | None
+    best_model: ModelResult
+    quad_model: ModelResult
+    calibration: CalibrationModel | None
+
+
+def fit_calibration(cal_specs: list[tuple[Path, float | None]]) -> CalibrationModel:
+    """Fit load_N = c0 + mx * accel_x on calibration recordings (each with optional |load| cap)."""
     axs: list[np.ndarray] = []
     ys: list[np.ndarray] = []
     sources: list[str] = []
-    for path in csv_files:
+    for path, max_load_n in cal_specs:
         rec = load_recording(path)
         if rec.load_n.size == 0 or rec.imu_t_s.size == 0:
             continue
@@ -129,18 +141,15 @@ def extract_kick_metrics(
     pk_i = int(np.argmax(rec.load_n))
     tp = float(rec.load_t_s[pk_i])
 
-    # 1. Raw (> 0 N)
     j_raw, f_raw, _, _ = _integrate_pulse_above_bg(
         rec.load_n, rec.load_t_s, pk_i, np.zeros_like(rec.load_n)
     )
 
-    # 2. Static zero offset c0 only (from calibration, or 0 if no cal)
     c0 = cal.c0_n if cal is not None else 0.0
     j_c0, f_c0, _, _ = _integrate_pulse_above_bg(
         rec.load_n, rec.load_t_s, pk_i, np.full_like(rec.load_n, c0)
     )
 
-    # 3. Local pre-impact baseline right before pulse onset
     pre_lo = tp - pre_window_ms[0] / 1e3
     pre_hi = tp - pre_window_ms[1] / 1e3
     pre_mask = (rec.load_t_s >= pre_lo) & (rec.load_t_s <= pre_hi)
@@ -149,7 +158,6 @@ def extract_kick_metrics(
         rec.load_n, rec.load_t_s, pk_i, np.full_like(rec.load_n, bg_pre)
     )
 
-    # 4. Full point-by-point IMU compensation: load - (c0 + mx * ax(t))
     if cal is not None and rec.imu_t_s.size > 1:
         ax_on_load = np.interp(rec.load_t_s, rec.imu_t_s, rec.accel_x)
         bg_imu = cal.c0_n + cal.mx_kg * ax_on_load
@@ -227,7 +235,6 @@ def build_candidate_models(
     """Fit 1-param quadratic, 2-param power-law, 2-param linear, and optional Coulomb+viscous drag."""
     models: list[ModelResult] = []
 
-    # 1. Through-origin quadratic: d = k * x^2
     def _quad_fp(xm: np.ndarray, ym: np.ndarray, xq: np.ndarray) -> np.ndarray:
         k = float(np.dot(xm**2, ym) / np.dot(xm**2, xm**2))
         return k * (xq**2)
@@ -249,7 +256,6 @@ def build_candidate_models(
 
     models.append(_eval_model("Quadratic (const decel)", feature_label, x, y, _quad_fp, _quad_desc))
 
-    # 2. Power-law (log-log OLS): d = a * x^b
     def _pow_fp(xm: np.ndarray, ym: np.ndarray, xq: np.ndarray) -> np.ndarray:
         b, log_a = np.polyfit(np.log(xm), np.log(ym), 1)
         return np.exp(log_a) * (xq**b)
@@ -265,7 +271,6 @@ def build_candidate_models(
 
     models.append(_eval_model("Power law", feature_label, x, y, _pow_fp, _pow_desc))
 
-    # 3. Linear: d = a * x + b
     def _lin_fp(xm: np.ndarray, ym: np.ndarray, xq: np.ndarray) -> np.ndarray:
         a, b = np.polyfit(xm, ym, 1)
         return a * xq + b
@@ -280,7 +285,6 @@ def build_candidate_models(
 
     models.append(_eval_model("Linear", feature_label, x, y, _lin_fp, _lin_desc))
 
-    # 4. Coulomb + linear viscous drag (only for impulse with known ball mass)
     if is_impulse and ball_mass_kg is not None:
         m = ball_mass_kg
 
@@ -399,10 +403,12 @@ def _plot_model_fits(
     ]:
         for km, xv, yv in zip(metrics, xvals, d):
             has_note = bool(km.entry.note)
+            marker = "^" if km.entry.is_reverse else "o"
             ax.scatter(
                 xv,
                 yv,
                 s=60,
+                marker=marker,
                 facecolors="none" if has_note else "black",
                 edgecolors="tab:red" if has_note else "black",
                 linewidths=1.5,
@@ -450,7 +456,6 @@ def _plot_residuals(
 
     unit_s = f" ({distance_unit})" if distance_unit else ""
     d = np.array([km.entry.distance for km in metrics], dtype=np.float64)
-    ids = [km.entry.file_id for km in metrics]
     x_pos = np.arange(len(metrics))
 
     fig, axes = plt.subplots(1, 2, figsize=(13.5, 4.6), constrained_layout=True)
@@ -458,7 +463,6 @@ def _plot_residuals(
 
     colors = ["tab:purple", "tab:blue", "tab:gray", "tab:orange"]
 
-    # Panel 1: Actual vs LOOCV predicted
     ax = axes[0]
     lim = float(np.max(d)) * 1.12
     ax.plot([0, lim], [0, lim], ls="--", color="black", lw=1.0, alpha=0.6, label="ideal (y = x)")
@@ -471,7 +475,6 @@ def _plot_residuals(
             alpha=0.85,
             label=f"{mres.name} (RMSE={mres.loocv_rmse_m:.3f})",
         )
-    # Annotate points using the best-LOOCV model
     best_m = min(models, key=lambda m: m.loocv_rmse_m)
     for km, actual, pred in zip(metrics, d, best_m.loocv_preds):
         ax.annotate(km.entry.file_id, (actual, pred), textcoords="offset points", xytext=(4, 3), fontsize=8)
@@ -482,7 +485,6 @@ def _plot_residuals(
     ax.grid(True, alpha=0.3)
     ax.legend(loc="upper left", fontsize=8)
 
-    # Panel 2: Per-recording signed LOOCV residuals for each model
     ax = axes[1]
     width = 0.8 / max(len(models), 1)
     for idx, mres in enumerate(models):
@@ -497,10 +499,13 @@ def _plot_residuals(
             label=mres.name,
         )
     ax.axhline(0.0, color="black", lw=0.9)
-    labels = [f"{km.entry.file_id}\n({km.entry.distance:g})" for km in metrics]
+    labels = [
+        f"{km.entry.file_id}{'*' if km.entry.is_reverse else ''}\n({km.entry.distance:g})"
+        for km in metrics
+    ]
     ax.set_xticks(x_pos, labels, fontsize=8.5)
     ax.set_ylabel(f"LOOCV error: predicted - measured{unit_s}")
-    ax.set_xlabel("Recording ID (measured distance)")
+    ax.set_xlabel("Recording ID (measured distance; * = reverse)")
     ax.grid(True, axis="y", alpha=0.3)
     ax.legend(loc="best", fontsize=8)
 
@@ -508,63 +513,36 @@ def _plot_residuals(
     plt.close(fig)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Compare baseline compensations and fit kick-strength to distance models."
-    )
-    parser.add_argument("notes_file", type=Path, help="Path to manual notes .txt file.")
-    parser.add_argument(
-        "--recordings-dir",
-        type=Path,
-        default=None,
-        help="Directory containing .csv files (default: parent of notes_file).",
-    )
-    parser.add_argument(
-        "--cal-files",
-        nargs="*",
-        type=Path,
-        default=[],
-        help="Optional calibration .csv files (e.g. air swings, static holds) for gravity/inertia model.",
-    )
-    parser.add_argument(
-        "--cal-max-load",
-        type=float,
-        default=None,
-        help="Optional |load| cap (N) when fitting calibration files (e.g. 5.0 to skip ceiling press).",
-    )
-    parser.add_argument(
-        "--baseline-mode",
-        choices=["raw", "c0", "pre"],
-        default="raw",
-        help="Primary baseline compensation for model plots and lookup table (default: raw).",
-    )
-    parser.add_argument(
-        "--exclude",
-        nargs="*",
-        default=[],
-        help="Optional recording IDs to exclude.",
-    )
-    parser.add_argument(
-        "--zoom-ms",
-        type=float,
-        default=25.0,
-        help="Half-width (ms) for compensation waveform plot (default: 25).",
-    )
-    parser.add_argument(
-        "--out-dir",
-        type=Path,
-        default=None,
-        help="Directory to write model CSVs and diagnostic figures.",
-    )
-    args = parser.parse_args()
+def run_fit(
+    series_or_notes: str | Path,
+    recordings_dir: Path | None = None,
+    cal_files: list[Path] | None = None,
+    cal_max_load: float | None = None,
+    no_cal: bool = False,
+    baseline_mode: str = "raw",
+    exclude: list[str] | None = None,
+    include_excluded: bool = False,
+    zoom_ms: float = 25.0,
+    out_dir: Path | None = None,
+) -> FitSummary:
+    """Fit kick-strength to distance models for a series or notes file."""
+    series_name, notes_path, default_rec_dir = find_notes_file(series_or_notes)
+    rec_dir = recordings_dir or default_rec_dir
+    notes = load_notes(notes_path)
+    excluded = set(exclude or [])
 
-    notes = load_notes(args.notes_file)
-    rec_dir = args.recordings_dir or args.notes_file.parent
-    excluded = set(args.exclude)
+    cal_specs: list[tuple[Path, float | None]] = []
+    if not no_cal:
+        if cal_files:
+            cal_specs = [(p, cal_max_load) for p in cal_files]
+        else:
+            for ce in notes.calibration_entries():
+                cap = cal_max_load if cal_max_load is not None else ce.max_load_n
+                cal_specs.append((resolve_recording_path(rec_dir, ce.file_id), cap))
 
     cal: CalibrationModel | None = None
-    if args.cal_files:
-        cal = fit_calibration(args.cal_files, max_load_n=args.cal_max_load)
+    if cal_specs:
+        cal = fit_calibration(cal_specs)
         print(
             f"Calibration ({', '.join(cal.source_files)}): "
             f"load = {cal.c0_n:+.4f} + ({cal.mx_kg:+.4f}) * ax "
@@ -572,14 +550,14 @@ def main() -> None:
         )
 
     metrics: list[KickMetrics] = []
-    for entry in notes.entries:
-        if entry.distance is None or entry.file_id in excluded:
+    for entry in notes.kick_entries(include_excluded=include_excluded):
+        if entry.file_id in excluded:
             continue
         rec = load_recording(resolve_recording_path(rec_dir, entry.file_id))
         metrics.append(extract_kick_metrics(entry, rec, cal))
 
     if len(metrics) < 3:
-        raise SystemExit("Need at least 3 distance-labeled recordings to fit models.")
+        raise SystemExit(f"Need at least 3 distance-labeled kicks in {notes_path} (found {len(metrics)}).")
 
     d = np.array([km.entry.distance for km in metrics], dtype=np.float64)
     g_vals = [km.recording.gravity_ms2 for km in metrics if km.recording.gravity_ms2]
@@ -591,7 +569,8 @@ def main() -> None:
     )
     ball_mass = notes.ball_mass_kg if has_metric_ball else None
 
-    print(f"Dataset: {notes.title or args.notes_file.stem} (n={len(metrics)})")
+    title = notes.title or series_name
+    print(f"Dataset: {title} (n={len(metrics)})")
     print(
         f"{'id':<4} {'dist':>5} {'bg_pre':>7} | "
         f"{'J_raw':>7} {'J_c0':>7} {'J_pre':>7} {'J_imu':>7} | "
@@ -599,13 +578,14 @@ def main() -> None:
     )
     print("-" * 88)
     for km in metrics:
+        tag_s = " ".join(f"[{t}]" for t in km.entry.tags)
+        note_s = f"{tag_s} {km.entry.note}".strip()
         print(
             f"{km.entry.file_id:<4} {km.entry.distance:5.2f} {km.bg_pre_n:+7.2f} | "
             f"{km.j_raw:7.4f} {km.j_c0:7.4f} {km.j_pre:7.4f} {km.j_imu:7.4f} | "
-            f"{km.f_raw:6.2f} {km.f_pre:6.2f}  {km.entry.note}"
+            f"{km.f_raw:6.2f} {km.f_pre:6.2f}  {note_s}"
         )
 
-    # Compare all baseline modes with 1-param quadratic & 2-param power law
     mode_map = {
         "raw": (
             np.array([km.j_raw for km in metrics]),
@@ -628,7 +608,7 @@ def main() -> None:
 
     print("\nBaseline-mode comparison on impulse J (evaluated by LOOCV):")
     all_model_rows: list[ModelResult] = []
-    for mode_name, (j_arr, f_arr) in mode_map.items():
+    for mode_name, (j_arr, _) in mode_map.items():
         if np.any(np.isnan(j_arr)):
             continue
         j_mods = build_candidate_models(j_arr, d, f"J_{mode_name}", True, ball_mass, g_mean)
@@ -641,12 +621,11 @@ def main() -> None:
             )
             all_model_rows.append(mr)
 
-    # Primary mode detailed models (both J and F_peak)
-    j_prim, f_prim = mode_map[args.baseline_mode]
-    j_models = build_candidate_models(j_prim, d, f"J_{args.baseline_mode}", True, ball_mass, g_mean)
-    f_models = build_candidate_models(f_prim, d, f"F_{args.baseline_mode}", False, None, None)
+    j_prim, f_prim = mode_map[baseline_mode]
+    j_models = build_candidate_models(j_prim, d, f"J_{baseline_mode}", True, ball_mass, g_mean)
+    f_models = build_candidate_models(f_prim, d, f"F_{baseline_mode}", False, None, None)
 
-    print(f"\nPeak-force models (baseline mode: {args.baseline_mode}):")
+    print(f"\nPeak-force models (baseline mode: {baseline_mode}):")
     for mr in f_models:
         print(
             f"  {mr.name:<24}: {mr.equation:<28} | "
@@ -655,12 +634,22 @@ def main() -> None:
         )
         all_model_rows.append(mr)
 
-    # Inverse lookup table over the observed distance range (no extrapolation!)
+    # Directionality check if [reverse] kicks exist
+    rev_mask = np.array([km.entry.is_reverse for km in metrics], dtype=bool)
+    if np.any(rev_mask) and np.any(~rev_mask):
+        best_j = min(j_models, key=lambda m: m.loocv_rmse_m)
+        signed_err = d - best_j.preds  # positive => rolled farther than model
+        print(
+            f"\nDirection check ({best_j.name}, measured - predicted): "
+            f"forward (n={int(np.sum(~rev_mask))}) mean={float(np.mean(signed_err[~rev_mask])):+.3f}, "
+            f"reverse (n={int(np.sum(rev_mask))}) mean={float(np.mean(signed_err[rev_mask])):+.3f}"
+        )
+
+    # Inverse lookup table over the observed distance range (no extrapolation)
     d_min, d_max = float(np.min(d)), float(np.max(d))
     step = 0.5 if (d_max - d_min) >= 1.0 else 0.25
     targets = np.arange(math.ceil(d_min / step) * step, d_max + 1e-9, step)
     if targets.size > 0:
-        # Power-law and quadratic inverse for primary J and F
         b_j, log_aj = np.polyfit(np.log(j_prim), np.log(d), 1)
         a_j = float(np.exp(log_aj))
         k_j = float(np.dot(j_prim**2, d) / np.dot(j_prim**2, j_prim**2))
@@ -671,7 +660,7 @@ def main() -> None:
         unit_s = f" ({notes.distance_unit})" if notes.distance_unit else ""
         print(
             f"\nInverse lookup within observed range [{d_min:g}, {d_max:g}]{unit_s} "
-            f"(baseline mode: {args.baseline_mode}):"
+            f"(baseline mode: {baseline_mode}):"
         )
         print(
             f"  {'target_d':>8} | {'J_pow (Ns)':>11} {'J_quad (Ns)':>12} | {'F_pow (N)':>10}"
@@ -684,11 +673,11 @@ def main() -> None:
             v0_col = f" | {jp / ball_mass:12.2f}" if ball_mass else ""
             print(f"  {td:8.2f} | {jp:11.4f} {jq:12.4f} | {fp:10.2f}{v0_col}")
 
-    if args.out_dir is not None:
+    if out_dir is not None:
         matplotlib.use("Agg")
-        args.out_dir.mkdir(parents=True, exist_ok=True)
+        out_dir.mkdir(parents=True, exist_ok=True)
 
-        with (args.out_dir / "model_comparison.csv").open("w", newline="", encoding="utf-8") as fh:
+        with (out_dir / "model_comparison.csv").open("w", newline="", encoding="utf-8") as fh:
             w = csv.writer(fh)
             w.writerow(
                 ["feature", "model", "equation", "params", "r2", "rmse", "loocv_rmse", "loocv_mae"]
@@ -707,15 +696,14 @@ def main() -> None:
                     ]
                 )
 
-        title = notes.title or args.notes_file.stem
         dist_label = f"distance ({notes.distance_unit})" if notes.distance_unit else "distance"
         _plot_compensation_comparison(
             metrics,
             cal,
             title,
             notes.distance_unit,
-            zoom_ms=args.zoom_ms,
-            out_path=args.out_dir / "compensation_comparison.png",
+            zoom_ms=zoom_ms,
+            out_path=out_dir / "compensation_comparison.png",
         )
         _plot_model_fits(
             metrics,
@@ -723,19 +711,107 @@ def main() -> None:
             f_models,
             j_prim,
             f_prim,
-            args.baseline_mode,
+            baseline_mode,
             title,
             dist_label,
-            out_path=args.out_dir / "model_fits.png",
+            out_path=out_dir / "model_fits.png",
         )
         _plot_residuals(
             metrics,
             j_models,
             title,
             notes.distance_unit,
-            out_path=args.out_dir / "residuals.png",
+            out_path=out_dir / "residuals.png",
         )
-        print(f"\nWrote model_comparison.csv and plots to {args.out_dir}")
+        print(f"\nWrote model_comparison.csv and plots to {out_dir}")
+
+    return FitSummary(
+        series_name=series_name,
+        title=title,
+        n_kicks=len(metrics),
+        distance_unit=notes.distance_unit,
+        best_model=min(j_models, key=lambda m: m.loocv_rmse_m),
+        quad_model=j_models[0],
+        calibration=cal,
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Compare baseline compensations and fit kick-strength to distance models."
+    )
+    parser.add_argument(
+        "series_or_notes",
+        type=str,
+        help="Series name (under recordings/), series directory, or path to notes.txt.",
+    )
+    parser.add_argument(
+        "--recordings-dir",
+        type=Path,
+        default=None,
+        help="Directory containing .csv files (default: parent of notes file).",
+    )
+    parser.add_argument(
+        "--cal-files",
+        nargs="*",
+        type=Path,
+        default=None,
+        help="Optional explicit calibration .csv files (default: auto-read 'cal' entries from notes).",
+    )
+    parser.add_argument(
+        "--cal-max-load",
+        type=float,
+        default=None,
+        help="Optional |load| cap (N) override for calibration files.",
+    )
+    parser.add_argument(
+        "--no-cal",
+        action="store_true",
+        help="Skip calibration even if 'cal' entries exist in notes.",
+    )
+    parser.add_argument(
+        "--baseline-mode",
+        choices=["raw", "c0", "pre"],
+        default="raw",
+        help="Primary baseline compensation for model plots and lookup table (default: raw).",
+    )
+    parser.add_argument(
+        "--exclude",
+        nargs="*",
+        default=[],
+        help="Additional recording IDs to exclude.",
+    )
+    parser.add_argument(
+        "--include-excluded",
+        action="store_true",
+        help="Include entries tagged [exclude] in the notes file.",
+    )
+    parser.add_argument(
+        "--zoom-ms",
+        type=float,
+        default=25.0,
+        help="Half-width (ms) for compensation waveform plot (default: 25).",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="Directory to write model CSVs and diagnostic figures.",
+    )
+    args = parser.parse_args()
+
+    run_fit(
+        series_or_notes=args.series_or_notes,
+        recordings_dir=args.recordings_dir,
+        cal_files=args.cal_files,
+        cal_max_load=args.cal_max_load,
+        no_cal=args.no_cal,
+        baseline_mode=args.baseline_mode,
+        exclude=args.exclude,
+        include_excluded=args.include_excluded,
+        zoom_ms=args.zoom_ms,
+        out_dir=args.out_dir,
+    )
 
 
 if __name__ == "__main__":
