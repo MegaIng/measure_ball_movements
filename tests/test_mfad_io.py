@@ -127,31 +127,41 @@ def test_load_notes_template_and_new_format(tmp_path: Path) -> None:
     assert ds.calibration_entries()[0].max_load_n == pytest.approx(4.5)
 
 
-def test_load_notes_validation_errors(tmp_path: Path) -> None:
-    # Non key:value metadata line before '--- measurements ---' is rejected
-    bad_meta = tmp_path / "bad_meta.txt"
-    bad_meta.write_text("field: old grass\nfile distance(m) note\n0B 2.1\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="Expected 'key: value' metadata"):
-        load_notes(bad_meta)
-
-    # Invalid distance token
-    bad = tmp_path / "bad.txt"
-    bad.write_text("--- measurements ---\n01 not_a_number\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="Could not parse distance/type"):
-        load_notes(bad)
-
-    # Single token line in measurements
-    bad2 = tmp_path / "bad2.txt"
-    bad2.write_text("--- measurements ---\n01\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="Could not parse measurement line"):
-        load_notes(bad2)
-
-    # Invalid max_load attribute
-    bad_attr = tmp_path / "bad_attr.txt"
-    bad_attr.write_text("--- measurements ---\n01 cal max_load=abc\n", encoding="utf-8")
-    ds_bad = load_notes(bad_attr)
-    with pytest.raises(ValueError, match="Invalid max_load"):
-        _ = ds_bad.calibration_entries()[0].max_load_n
+@pytest.mark.parametrize(
+    ("content", "err_match"),
+    [
+        ("field: old grass\nfile distance(m) note\n0B 2.1\n", "Expected 'key: value' metadata"),
+        (": orphan value\n", "Empty metadata key"),
+        ("field: A\nfield: B\n", "Duplicate metadata key"),
+        ("ball_mass: 0,168kg\n", "decimal separator"),
+        ("ball_mass: 168\n", "Invalid ball_mass"),
+        ("ball_mass: ~168g\n", "Invalid ball_mass"),
+        ("ball_mass: 0g\n", "mass must be positive"),
+        ("ball_circumference: 0,43m\n", "decimal separator"),
+        ("ball_circumference: 43\n", "Invalid ball_circumference"),
+        ("ball_circumference: 0cm\n", "length must be positive"),
+        ("--- measurements ---\n01 2,1\n", "decimal separator"),
+        ("--- measurements ---\n01 not_a_number\n", "Could not parse distance/type"),
+        ("--- measurements ---\n01 0\n", "positive finite number"),
+        ("--- measurements ---\n01 -1.5\n", "positive finite number"),
+        ("--- measurements ---\n01 nan\n", "positive finite number"),
+        ("--- measurements ---\n01\n", "Could not parse measurement line"),
+        ("--- measurements ---\n01 1.5\n01 2.0\n", "Duplicate file ID"),
+        ("--- measurements ---\n01 cal max_load=5,5N\n", "decimal separator"),
+        ("--- measurements ---\n01 cal max_load=abc\n", "Invalid max_load"),
+        ("--- measurements ---\n01 cal max_load=0N\n", "must be positive"),
+        ("--- measurements ---\n01 1.5 [reverse\n", "Unmatched"),
+        ("--- measurements ---\n01 1.5 []\n", "Empty tag"),
+        ("--- measurements ---\n01 1.5 dir=backwards\n", "Unrecognized dir="),
+    ],
+)
+def test_load_notes_rejects_ambiguous_or_invalid_human_input(
+    tmp_path: Path, content: str, err_match: str
+) -> None:
+    p = tmp_path / "notes.txt"
+    p.write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError, match=err_match):
+        load_notes(p)
 
 
 def test_series_discovery_and_path_resolution(tmp_path: Path) -> None:

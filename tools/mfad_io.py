@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,9 +13,11 @@ import numpy as np
 DEFAULT_RECORDINGS_ROOT = Path("recordings")
 DEFAULT_OUTPUT_ROOT = Path("analysis_output")
 
-_TAG_RE = re.compile(r"\[([^\[\]]+)\]")
+_TAG_RE = re.compile(r"\[([^\[\]]*)\]")
 _ATTR_RE = re.compile(r"(?<!\S)([A-Za-z_][A-Za-z0-9_-]*)=([^\s]+)")
 _SECTION_RE = re.compile(r"^-{2,}\s*measurements\s*-{2,}$", flags=re.IGNORECASE)
+_VALID_DIRS = {"forward", "fwd", "0", "reverse", "rev", "180"}
+_REVERSE_DIRS = {"reverse", "rev", "180"}
 _PLACEHOLDER_TYPES = {
     "cal": "cal",
     "skip": "skip",
@@ -77,17 +80,14 @@ class NoteEntry:
     def is_reverse(self) -> bool:
         if "reverse" in self.tags:
             return True
-        return self.attrs.get("dir", "").lower() in ("reverse", "rev", "180")
+        return self.attrs.get("dir", "").lower() in _REVERSE_DIRS
 
     @property
     def max_load_n(self) -> float | None:
         raw = self.attrs.get("max_load")
         if raw is None:
             return None
-        match = re.match(r"^(\d+(?:\.\d+)?)\s*n?$", raw.strip(), flags=re.IGNORECASE)
-        if not match:
-            raise ValueError(f"Invalid max_load attribute {raw!r} on entry {self.file_id!r}")
-        return float(match.group(1))
+        return _parse_max_load_n(raw, self.file_id)
 
 
 @dataclass
@@ -240,20 +240,36 @@ def load_recording(csv_path: str | Path) -> Recording:
     )
 
 
-def _parse_mass_kg(text: str) -> float | None:
-    match = re.search(r"(\d+(?:\.\d+)?)\s*(kg|g)\b", text, flags=re.IGNORECASE)
+def _comma_hint(text: str) -> str:
+    return " (use '.' as decimal separator, not ',')" if "," in text else ""
+
+
+def _parse_mass_kg(text: str) -> float:
+    clean = text.strip()
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(kg|g)", clean, flags=re.IGNORECASE)
     if not match:
-        return None
+        raise ValueError(
+            f"Invalid ball_mass {text!r}: expected a positive number with unit 'g' or 'kg' "
+            f"(e.g. '168g' or '0.168kg'){_comma_hint(clean)}"
+        )
     val = float(match.group(1))
+    if val <= 0:
+        raise ValueError(f"Invalid ball_mass {text!r}: mass must be positive")
     unit = match.group(2).lower()
     return val if unit == "kg" else val / 1000.0
 
 
-def _parse_length_m(text: str) -> float | None:
-    match = re.search(r"(\d+(?:\.\d+)?)\s*(cm|mm|m)\b", text, flags=re.IGNORECASE)
+def _parse_length_m(text: str) -> float:
+    clean = text.strip()
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(cm|mm|m)", clean, flags=re.IGNORECASE)
     if not match:
-        return None
+        raise ValueError(
+            f"Invalid ball_circumference {text!r}: expected a positive number with unit "
+            f"'mm', 'cm', or 'm' (e.g. '43cm' or '0.43m'){_comma_hint(clean)}"
+        )
     val = float(match.group(1))
+    if val <= 0:
+        raise ValueError(f"Invalid ball_circumference {text!r}: length must be positive")
     unit = match.group(2).lower()
     if unit == "m":
         return val
@@ -262,15 +278,46 @@ def _parse_length_m(text: str) -> float | None:
     return val / 1000.0
 
 
-def _parse_inline_note(raw_note: str) -> tuple[str, list[str], dict[str, str]]:
+def _parse_max_load_n(raw: str, file_id: str) -> float:
+    clean = raw.strip()
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*n?", clean, flags=re.IGNORECASE)
+    if not match:
+        raise ValueError(
+            f"Invalid max_load attribute {raw!r} on entry {file_id!r}: "
+            f"expected a positive number in Newtons (e.g. '5N'){_comma_hint(clean)}"
+        )
+    val = float(match.group(1))
+    if val <= 0:
+        raise ValueError(f"Invalid max_load attribute {raw!r} on entry {file_id!r}: must be positive")
+    return val
+
+
+def _parse_inline_note(raw_note: str, file_id: str) -> tuple[str, list[str], dict[str, str]]:
     """Extract [tags] and key=value pairs while leaving remaining note text intact."""
-    tags = [m.group(1).strip().lower() for m in _TAG_RE.finditer(raw_note)]
+    tags: list[str] = []
+    for m in _TAG_RE.finditer(raw_note):
+        tag = m.group(1).strip().lower()
+        if not tag:
+            raise ValueError(f"Empty tag '[]' on entry {file_id!r}")
+        tags.append(tag)
     without_tags = _TAG_RE.sub("", raw_note)
+    if "[" in without_tags or "]" in without_tags:
+        raise ValueError(f"Unmatched '[' or ']' in note on entry {file_id!r}: {raw_note!r}")
+
     attrs: dict[str, str] = {}
     for m in _ATTR_RE.finditer(without_tags):
         attrs[m.group(1).strip().lower()] = m.group(2).strip()
     clean = _ATTR_RE.sub("", without_tags)
     clean = re.sub(r"\s+", " ", clean).strip()
+
+    if "max_load" in attrs:
+        _parse_max_load_n(attrs["max_load"], file_id)
+    if "dir" in attrs and attrs["dir"].lower() not in _VALID_DIRS:
+        raise ValueError(
+            f"Unrecognized dir={attrs['dir']!r} on entry {file_id!r}: "
+            f"expected one of {sorted(_VALID_DIRS)}"
+        )
+
     return clean, tags, attrs
 
 
@@ -286,6 +333,7 @@ def load_notes(notes_path: str | Path) -> NotesDataset:
     path = Path(notes_path)
     metadata: dict[str, str] = {}
     entries: list[NoteEntry] = []
+    seen_file_ids: set[str] = set()
 
     with path.open("r", encoding="utf-8") as fh:
         raw_lines = [line.strip() for line in fh]
@@ -306,8 +354,14 @@ def load_notes(notes_path: str | Path) -> NotesDataset:
                 )
             key_raw, val_raw = line.split(":", 1)
             key = re.sub(r"\s+", "_", key_raw.strip().lower())
+            if not key:
+                raise ValueError(f"Empty metadata key on line {line_no} in {path}: {line!r}")
             val = val_raw.strip()
             if val:
+                if key in metadata:
+                    raise ValueError(
+                        f"Duplicate metadata key {key!r} on line {line_no} in {path}"
+                    )
                 metadata[key] = val
             continue
 
@@ -316,8 +370,12 @@ def load_notes(notes_path: str | Path) -> NotesDataset:
             raise ValueError(f"Could not parse measurement line {line_no} in {path}: {line!r}")
 
         file_id, token = parts[0], parts[1]
+        if file_id in seen_file_ids:
+            raise ValueError(f"Duplicate file ID {file_id!r} on line {line_no} in {path}")
+        seen_file_ids.add(file_id)
+
         raw_note = parts[2].strip() if len(parts) > 2 else ""
-        note_text, tags, attrs = _parse_inline_note(raw_note)
+        note_text, tags, attrs = _parse_inline_note(raw_note, file_id)
 
         token_low = token.lower()
         if token_low in _PLACEHOLDER_TYPES:
@@ -336,8 +394,14 @@ def load_notes(notes_path: str | Path) -> NotesDataset:
                 dist = float(token)
             except ValueError as exc:
                 raise ValueError(
-                    f"Could not parse distance/type {token!r} on line {line_no} in {path}: {line!r}"
+                    f"Could not parse distance/type {token!r} on line {line_no} in {path}: "
+                    f"{line!r}{_comma_hint(token)}"
                 ) from exc
+            if not math.isfinite(dist) or dist <= 0:
+                raise ValueError(
+                    f"Invalid distance {token!r} on line {line_no} in {path}: "
+                    f"must be a positive finite number (use 'skip' if the ball did not move)"
+                )
             entries.append(
                 NoteEntry(
                     file_id=file_id,
