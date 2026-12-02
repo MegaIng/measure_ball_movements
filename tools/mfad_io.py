@@ -17,17 +17,10 @@ _ATTR_RE = re.compile(r"(?<!\S)([A-Za-z_][A-Za-z0-9_-]*)=([^\s]+)")
 _SECTION_RE = re.compile(r"^-{2,}\s*measurements\s*-{2,}$", flags=re.IGNORECASE)
 _PLACEHOLDER_TYPES = {
     "cal": "cal",
-    "calibration": "cal",
     "skip": "skip",
     "bad": "skip",
-    "ignore": "skip",
-    "-": "ref",
-    "--": "ref",
     "---": "ref",
     "ref": "ref",
-    "note": "ref",
-    "na": "ref",
-    "n/a": "ref",
 }
 
 
@@ -103,7 +96,6 @@ class NotesDataset:
     title: str
     metadata: dict[str, str]
     metadata_lines: list[str]
-    columns: list[str]
     distance_unit: str | None
     ball_mass_kg: float | None
     ball_circumference_m: float | None
@@ -214,7 +206,7 @@ def load_recording(csv_path: str | Path) -> Recording:
                 load_t_us.append(t_us)
                 raw_load.append(int(row[1]))
                 load_n.append(float(row[2]))
-            else:
+            if row[3] != "":
                 imu_t_us.append(t_us)
                 accel_x.append(float(row[3]))
                 accel_y.append(float(row[4]))
@@ -283,16 +275,16 @@ def _parse_inline_note(raw_note: str) -> tuple[str, list[str], dict[str, str]]:
 
 
 def load_notes(notes_path: str | Path) -> NotesDataset:
-    """Parse a measurement series notes file.
+    """Parse a measurement series notes.txt file.
 
-    Supports:
-    - Comment lines starting with '#' and blank lines anywhere.
-    - Leading 'key: value' metadata lines (extensible with arbitrary custom keys).
-    - Optional '--- measurements ---' section divider and/or 'file distance...' header.
-    - Measurement rows: '<file_id> <distance|cal|skip|bad|---> [notes, [tags], key=value]'.
+    Format:
+    - Comment lines starting with '#' and blank lines are ignored anywhere.
+    - Metadata section (before '--- measurements ---'): 'key: value' lines.
+    - Measurements section (after '--- measurements ---'):
+      '<file_id> <distance|cal|skip|bad|---|ref> [notes, [tags], key=value]'.
     """
     path = Path(notes_path)
-    header_lines: list[str] = []
+    metadata: dict[str, str] = {}
     entries: list[NoteEntry] = []
 
     with path.open("r", encoding="utf-8") as fh:
@@ -306,31 +298,26 @@ def load_notes(notes_path: str | Path) -> NotesDataset:
             in_measurements = True
             continue
 
-        parts = line.split(maxsplit=2)
         if not in_measurements:
-            # Check if measurements started implicitly (legacy format without section divider)
-            if len(parts) >= 2 and not parts[0].endswith(":"):
-                try:
-                    float(parts[1])
-                    in_measurements = True
-                except ValueError:
-                    pass
-
-        if not in_measurements:
-            header_lines.append(line)
+            if ":" not in line:
+                raise ValueError(
+                    f"Expected 'key: value' metadata or '--- measurements ---' "
+                    f"on line {line_no} in {path}: {line!r}"
+                )
+            key_raw, val_raw = line.split(":", 1)
+            key = re.sub(r"\s+", "_", key_raw.strip().lower())
+            val = val_raw.strip()
+            if val:
+                metadata[key] = val
             continue
 
+        parts = line.split(maxsplit=2)
         if len(parts) < 2:
             raise ValueError(f"Could not parse measurement line {line_no} in {path}: {line!r}")
 
         file_id, token = parts[0], parts[1]
         raw_note = parts[2].strip() if len(parts) > 2 else ""
         note_text, tags, attrs = _parse_inline_note(raw_note)
-
-        # Allow a legacy column header right after '--- measurements ---'
-        if file_id.lower() == "file" and token.lower().startswith("distance"):
-            header_lines.append(line)
-            continue
 
         token_low = token.lower()
         if token_low in _PLACEHOLDER_TYPES:
@@ -362,56 +349,18 @@ def load_notes(notes_path: str | Path) -> NotesDataset:
                 )
             )
 
-    columns: list[str] = []
-    distance_unit: str | None = None
-    metadata_lines: list[str] = []
-    for hline in header_lines:
-        if hline.lower().startswith("file "):
-            columns = hline.split()
-            unit_match = re.search(r"\(([^)]+)\)", hline)
-            if unit_match:
-                distance_unit = unit_match.group(1).strip()
-        else:
-            metadata_lines.append(hline)
-
-    metadata: dict[str, str] = {}
-    title = ""
-    for mline in metadata_lines:
-        if ":" in mline:
-            key_raw, val_raw = mline.split(":", 1)
-            key = re.sub(r"\s+", "_", key_raw.strip().lower())
-            val = val_raw.strip()
-            if val:
-                metadata[key] = val
-        elif not title:
-            title = mline
-
-    if "field" in metadata:
-        title = metadata["field"]
-    elif not title and metadata_lines:
-        title = metadata_lines[0]
-
-    if "distance_unit" in metadata:
-        distance_unit = metadata["distance_unit"]
-
-    ball_mass_kg: float | None = None
-    ball_circumference_m: float | None = None
-    if "ball_mass" in metadata:
-        ball_mass_kg = _parse_mass_kg(metadata["ball_mass"])
-    if "ball_circumference" in metadata:
-        ball_circumference_m = _parse_length_m(metadata["ball_circumference"])
-    if "ball" in metadata:
-        if ball_mass_kg is None:
-            ball_mass_kg = _parse_mass_kg(metadata["ball"])
-        if ball_circumference_m is None:
-            ball_circumference_m = _parse_length_m(metadata["ball"])
+    title = metadata.get("field", "")
+    distance_unit = metadata.get("distance_unit")
+    ball_mass_kg = _parse_mass_kg(metadata["ball_mass"]) if "ball_mass" in metadata else None
+    ball_circumference_m = (
+        _parse_length_m(metadata["ball_circumference"]) if "ball_circumference" in metadata else None
+    )
 
     return NotesDataset(
         path=path,
         title=title,
         metadata=metadata,
-        metadata_lines=[f"{k}: {v}" for k, v in metadata.items()] if metadata else metadata_lines,
-        columns=columns,
+        metadata_lines=[f"{k}: {v}" for k, v in metadata.items()],
         distance_unit=distance_unit,
         ball_mass_kg=ball_mass_kg,
         ball_circumference_m=ball_circumference_m,
@@ -423,7 +372,7 @@ def find_notes_file(
     series_or_path: str | Path,
     recordings_root: Path = DEFAULT_RECORDINGS_ROOT,
 ) -> tuple[str, Path, Path]:
-    """Resolve a series name, series directory, or notes .txt path.
+    """Resolve a series name, series directory, or explicit notes file path.
 
     Returns (series_name, notes_file_path, recordings_dir).
     """
@@ -431,19 +380,11 @@ def find_notes_file(
     if p.is_file():
         return (p.parent.name, p, p.parent)
 
-    candidates = [p, recordings_root / p]
-    for folder in candidates:
+    for folder in (p, recordings_root / p):
         if folder.is_dir():
-            default_notes = folder / "notes.txt"
-            if default_notes.is_file():
-                return (folder.name, default_notes, folder)
-            txt_files = sorted(folder.glob("*.txt"))
-            if len(txt_files) == 1:
-                return (folder.name, txt_files[0], folder)
-            if len(txt_files) > 1:
-                raise FileNotFoundError(
-                    f"Multiple .txt files in {folder}; pass the specific notes file path."
-                )
+            notes_file = folder / "notes.txt"
+            if notes_file.is_file():
+                return (folder.name, notes_file, folder)
             raise FileNotFoundError(f"No notes.txt found inside {folder}")
 
     raise FileNotFoundError(
@@ -453,7 +394,7 @@ def find_notes_file(
 
 
 def discover_series(recordings_root: Path = DEFAULT_RECORDINGS_ROOT) -> list[tuple[str, Path, Path]]:
-    """Discover all measurement series folders under recordings_root."""
+    """Discover all measurement series folders under recordings_root containing notes.txt."""
     if not recordings_root.is_dir():
         return []
     found: list[tuple[str, Path, Path]] = []
@@ -463,10 +404,6 @@ def discover_series(recordings_root: Path = DEFAULT_RECORDINGS_ROOT) -> list[tup
         notes_file = child / "notes.txt"
         if notes_file.is_file():
             found.append((child.name, notes_file, child))
-        else:
-            txts = sorted(child.glob("*.txt"))
-            if len(txts) == 1:
-                found.append((child.name, txts[0], child))
     return found
 
 

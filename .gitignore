@@ -2,6 +2,9 @@
 .pixi/*
 !.pixi/config.toml
 __pycache__/
+.pytest_cache/
+.coverage
+htmlcov/
 
 
 # IDE

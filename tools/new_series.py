@@ -63,8 +63,8 @@ def main() -> None:
     print(f"Created measurement series folder: {series_dir}")
     print(f"Created notes file from template:  {notes_dst}")
     print("\nNext steps:")
-    print(f"  1. Copy your MFAD .csv files from the SD card into {series_dir}/")
-    print(f"  2. Fill in {notes_dst} (instructions & checklist are inside the file)")
+    print(f"  1. Run the experiments while filling in {notes_dst} (instructions & checklist are inside the file)")
+    print(f"  2. Copy the MFAD .csv files from the SD card into {series_dir}/")
     print(f"  3. Run analysis: pixi run series {clean_name}")
 
 

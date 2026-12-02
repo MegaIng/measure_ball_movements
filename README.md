@@ -26,15 +26,17 @@ measure_ball_floor/
    ```
    This creates `recordings/my_new_floor/` with a fresh `notes.txt` copied from [templates/notes.txt](templates/notes.txt).
 
-2. **Collect recordings in the lab** (see the protocol checklist in [templates/notes.txt](templates/notes.txt) or below), copy the `.csv` files from the SD card into `recordings/my_new_floor/`, and fill in `recordings/my_new_floor/notes.txt`.
+2. **Run the experiments while filling in `recordings/my_new_floor/notes.txt`** (follow the protocol checklist inside [templates/notes.txt](templates/notes.txt) or below).
 
-3. **Run the full analysis pipeline for the series:**
+3. **Copy the `.csv` files from the SD card** into `recordings/my_new_floor/`.
+
+4. **Run the full analysis pipeline for the series:**
    ```bash
    pixi run series my_new_floor
    ```
    Outputs (tables and plots) are written to `analysis_output/my_new_floor/`.
 
-4. **Re-run all series at once** (plus a cross-series summary):
+5. **Re-run all series at once** (plus a cross-series summary):
    ```bash
    pixi run all-series
    ```
@@ -55,7 +57,7 @@ The format is designed to be quick to type in any plain-text editor, easy to ext
     - a **number** (e.g. `2.1`) for a ball kick distance,
     - `cal` for a calibration recording (air swings, static orientation hold) — automatically picked up by `pixi run series`,
     - `skip` or `bad` for discarded recordings kept for traceability,
-    - `---` (or `ref` / `note`) for other non-distance reference recordings.
+    - `---` (or `ref`) for other non-distance reference recordings.
   - Optional inline `[tags]` anywhere in the note:
     - `[exclude]` — keeps the measured distance in the notes/audit log while excluding the kick from model fitting by default.
     - `[reverse]` — marks an opposite-direction (180°) kick for slope/grain checks.
@@ -90,3 +92,4 @@ All scripts can also be invoked directly via `pixi run`:
 - `pixi run analyze <notes.txt> [--out-dir dir]` — waveform grids, basic correlations, and `summary.csv`.
 - `pixi run calibrate <cal1.csv ...> [--max-load 5] [--check-notes notes.txt]` — fit and verify gravity/inertia compensation.
 - `pixi run fit <notes.txt> [--cal-files ...] [--baseline-mode raw|c0|pre] [--out-dir dir]` — compare baseline compensations, fit distance models with LOOCV, and print an inverse kick-strength lookup table.
+- `pixi run test` — run the `pytest` suite with coverage report over `tools/`.
