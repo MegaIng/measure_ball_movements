@@ -23,28 +23,27 @@
 # RECOMMENDED TEST & CALIBRATION PROTOCOL
 #   Before recording:
 #     - Check SD card free space and note the starting file ID (empty SD = 00).
-#     - Hold device horizontally and verify zero load looks reasonable.
 #     - Wait for each SD write to finish before starting the next run or
 #       powering off (avoids 0-byte CSV files).
 #
 #   Calibration runs (mark as "cal", ~1 minute total):
-#     - Static orientation hold (1 file): hold still 2-3 s each horizontally,
+#     - [ ] Static orientation hold (1 file): hold still 2-3 s each horizontally,
 #       pointing straight up, and pointing straight down without touching
 #       anything. Measures zero offset and hitting-head mass (~343 g).
-#     - Air swings (1 file): 2-3 normal kicking swings in mid-air without
+#     - [ ] Air swings (1 file): 2-3 normal kicking swings in mid-air without
 #       touching the ball or floor. Verifies dynamic inertia compensation.
-#     - Optional known-weight check: hang a known mass or press on a scale if
+#     - [ ] Optional known-weight check: hang a known mass or press on a scale if
 #       checking whether the firmware load-cell scale factor has drifted.
 #
 #   Ball-kick runs (aim for ~12-20 clean kicks across the full range):
 #     - Start recording 1-2 s before the swing, kick cleanly through ball
 #       center, and stop 1-2 s after (keeps files short and clean).
-#     - Weak kicks (3-4 runs, ~0.3-1.0 m): anchors low-speed rolling behavior.
-#     - Medium kicks (4-6 runs, ~1.0-2.5 m): include 3-4 repeats of similar
+#     - [ ] Weak kicks (3-4 runs, ~0.3-1.0 m): anchors low-speed rolling behavior.
+#     - [ ] Medium kicks (4-6 runs, ~1.0-2.5 m): include 3-4 repeats of similar
 #       strength to measure natural floor/kick scatter.
-#     - Strong kicks (3-5 runs, ~2.5-4.5+ m): prevents one point dominating
-#       the upper end of the curve.
-#     - Opposite-direction kicks (3-4 runs, tag [reverse]): kick 180 deg in
+#     - [ ] Strong kicks (3-5 runs, ~2.5-4.5+ m)
+#     - [ ] Full field kicks (1-2 runs, 6-9 m)
+#     - [ ] Opposite-direction kicks (3-4 runs, tag [reverse]): kick 180 deg in
 #       the reverse direction on the same strip to check floor slope or turf
 #       grain/nap directionality.
 #     - If a kick hits the floor or double-hits, still log it with "skip" or
